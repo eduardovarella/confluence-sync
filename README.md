@@ -20,3 +20,11 @@ Set both site URLs, account emails, and folder IDs in `config.json`. Set the cor
 ```
 
 Discovery uses only GET requests and makes no sync-state changes. A tenant access error is reported to standard error, and the command returns a nonzero exit code if either inventory fails. The inventory reflects the content visible to the configured accounts.
+
+## Preview a sync
+
+```powershell
+.\ConfluenceSync.ps1 plan example
+```
+
+The plan lists creates and page updates with their direction, skips, and items that need review. It reads `state.json` beside the configuration file when present. Without saved mappings, it treats the pair as a first sync and flags possible matches for review. The planner checks for title collisions within the visible folder trees. The preview makes no remote or local state changes.

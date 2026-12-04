@@ -1,4 +1,4 @@
-"""Read-only inventory of a configured Confluence Cloud folder pair."""
+"""Discover and preview changes for a Confluence Cloud folder pair."""
 
 import argparse
 from collections import Counter
@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from dotenv import load_dotenv
 import requests
+from sync_plan import build_plan, load_mappings, print_plan
 
 ROOT = Path(__file__).resolve().parent
 
@@ -97,7 +98,7 @@ def descendants(session, folder_url):
         params["cursor"] = cursor
 
 
-def inventory(endpoint):
+def inventory(endpoint, versioned_ids=()):
     name, folder_id, api_root, email, token = endpoint
     folder_url = f"{api_root}/wiki/api/v2/folders/{folder_id}"
     with requests.Session() as session:
@@ -105,7 +106,15 @@ def inventory(endpoint):
         session.headers["Accept"] = "application/json"
         folder = get_json(session, folder_url)
         items = list(descendants(session, folder_url))
+        for item in items:
+            if item["type"] == "page" and item["id"] in versioned_ids:
+                page = get_json(session, f"{api_root}/wiki/api/v2/pages/{item['id']}")
+                item["version"] = page["version"]["number"]
+    return folder, items
 
+
+def print_inventory(endpoint, folder, items):
+    name, folder_id, *_ = endpoint
     counts = Counter(item["type"] for item in items)
     print(f"{name}: {folder['title']} [{folder_id}]")
     for item in items:
@@ -117,32 +126,54 @@ def inventory(endpoint):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["discover"])
+    parser.add_argument("command", choices=["discover", "plan"])
     parser.add_argument("pair", help="Name of the folder pair in config.json")
     parser.add_argument("--config", type=Path, default=ROOT / "config.json")
+    parser.add_argument("--state", type=Path, help="State file for plan (defaults to state.json beside config)")
     args = parser.parse_args()
 
     load_dotenv(ROOT / ".env", override=False, interpolate=False)
     try:
         endpoints = load_pair(args.config, args.pair)
+        roots = {name: folder_id for name, folder_id, *_ in endpoints}
+        mappings = []
     except DiscoveryError as error:
         print(f"Configuration: {error}", file=sys.stderr)
         return 2
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         print(f"Could not read the expected configuration from {args.config}.", file=sys.stderr)
         return 2
-
-    failed = False
-    for endpoint in endpoints:
+    if args.command == "plan":
+        state_path = args.state or args.config.with_name("state.json")
         try:
-            inventory(endpoint)
+            mappings = load_mappings(state_path, args.pair, roots)
+        except (OSError, ValueError):
+            print(f"Could not read valid mappings for {args.pair!r} from {state_path}.", file=sys.stderr)
+            return 2
+
+    inventories = {}
+    for endpoint in endpoints:
+        name = endpoint[0]
+        try:
+            versioned_ids = {mapping[name]["id"] for mapping in mappings}
+            folder, items = inventory(endpoint, versioned_ids)
+            if args.command == "discover":
+                print_inventory(endpoint, folder, items)
+            inventories[name] = items
         except DiscoveryError as error:
-            print(f"{endpoint[0]}: {error}", file=sys.stderr)
-            failed = True
+            print(f"{name}: {error}", file=sys.stderr)
         except (ValueError, KeyError, TypeError, AttributeError):
-            print(f"{endpoint[0]}: Unexpected response from Confluence.", file=sys.stderr)
-            failed = True
-    return int(failed)
+            print(f"{name}: Unexpected response from Confluence.", file=sys.stderr)
+    if len(inventories) != len(endpoints):
+        return 1
+    if args.command == "plan":
+        try:
+            actions = build_plan(roots, inventories, mappings)
+        except (KeyError, TypeError, AttributeError):
+            print("Unexpected content metadata from Confluence.", file=sys.stderr)
+            return 1
+        print_plan(args.pair, actions)
+    return 0
 
 
 if __name__ == "__main__":

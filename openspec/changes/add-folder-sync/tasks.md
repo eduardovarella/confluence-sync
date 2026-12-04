@@ -9,8 +9,8 @@ Draft. Approve the solution and plan before starting implementation. After each 
 
 ## 2. Dry-run planning
 
-- [ ] 2.1 Read existing mappings and show the direction of planned creates and updates and list skipped items without writing.
-- [ ] 2.2 Report ambiguous matches, unsupported items, missing mapped items, and unexpected edits on both sides.
+- [x] 2.1 Read existing mappings and show the direction of planned creates and updates and list skipped items without writing.
+- [x] 2.2 Report ambiguous matches, unsupported items, missing mapped items, and unexpected edits on both sides.
 
 ## 3. Apply folder and page changes
 
