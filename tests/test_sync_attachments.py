@@ -1,13 +1,15 @@
 """Regression checks for attachment planning and checkpointing."""
 
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
 from confluence_sync import download_attachment, upload_attachment
-from sync_attachments import apply_attachments, attachment_entry, compare_files
-from sync_apply import read_state
+from sync_attachments import AttachmentDownloadError, apply_attachments, attachment_entry, compare_files
+from sync_apply import ApplyError, read_state
 
 
 def file(item_id, page, version=1):
@@ -54,6 +56,32 @@ class AttachmentTests(unittest.TestCase):
             self.assertEqual(download_attachment(tenant, "https://example.atlassian.net", file("1", "10")), b"png")
             media.get.assert_called_once_with("https://media.atlassian.com/file", timeout=90, allow_redirects=False)
         self.assertEqual(tenant.get.call_count, 1)
+
+    def test_failed_image_download_leaves_mapping_and_allows_pdf_upload(self):
+        image, good_copy = file("1", "10"), file("2", "20")
+        mapping = {"a": attachment_entry(image), "b": attachment_entry(good_copy)}
+        broken = dict(image, version=2, size=0)
+        pdf = dict(file("3", "10"), title="report.pdf")
+        copy = dict(pdf, id="4", parentId="20")
+        actions = compare_files("a", "b", [broken, pdf], [good_copy], [mapping], "10", "20")
+        pair = {"mappings": [{"a": {"id": "10"}, "b": {"id": "20"}}],
+                "attachments": [mapping], "lastSuccessfulSync": "previous"}
+        state = {"pairs": {"test": pair}}
+        downloads = Mock(side_effect=[AttachmentDownloadError("HTTP 400"), b"pdf"])
+        upload = Mock(return_value=copy)
+        errors = StringIO()
+        with TemporaryDirectory() as tmp, redirect_stderr(errors):
+            path = Path(tmp) / "state.json"
+            with self.assertRaisesRegex(ApplyError, "Sync incomplete"):
+                apply_attachments(path, state, pair, actions, Mock(side_effect=[[broken, pdf], [good_copy]]),
+                                  downloads, upload)
+            saved = read_state(path)["pairs"]["test"]
+        upload.assert_called_once_with("b", "20", None, pdf, b"pdf")
+        self.assertIn("image.png", errors.getvalue())
+        self.assertIn("HTTP 400", errors.getvalue())
+        self.assertEqual(saved["attachments"], [mapping, {"a": attachment_entry(pdf), "b": attachment_entry(copy)}])
+        self.assertEqual(saved["lastSuccessfulSync"], "previous")
+        self.assertNotIn("pending", saved)
 
     def test_upload_uses_create_and_update_by_id_endpoints(self):
         for target in (None, "2"):

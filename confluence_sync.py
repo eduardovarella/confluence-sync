@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 from dotenv import load_dotenv
 import requests
 from sync_apply import ApplyError, WriteRejected, apply_changes, check_pending, lock_state, read_state
-from sync_attachments import apply_attachments, plan_attachments
+from sync_attachments import AttachmentDownloadError, apply_attachments, plan_attachments
 from sync_links import plan_links
 from sync_plan import build_plan, load_mappings, print_plan
 
@@ -156,15 +156,15 @@ def download_attachment(session, api_root, item):
                 url = urljoin(response.url, response.headers["Location"])
                 parsed = urlsplit(url)
                 if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
-                    raise ApplyError("Confluence returned an invalid attachment download URL.")
+                    raise AttachmentDownloadError("Confluence returned an invalid attachment download URL.")
                 response = media.get(url, timeout=90, allow_redirects=False)
         if response.status_code != 200:
-            raise ApplyError(f"Attachment download failed (HTTP {response.status_code}).")
+            raise AttachmentDownloadError(f"Attachment download failed (HTTP {response.status_code}).")
         if item["size"] is not None and len(response.content) != item["size"]:
-            raise ApplyError("Downloaded attachment size differs from the planned file.")
+            raise AttachmentDownloadError("Downloaded attachment size differs from the planned file.")
         return response.content
     except requests.RequestException:
-        raise ApplyError("Could not download the source attachment.") from None
+        raise AttachmentDownloadError("Could not download the source attachment.") from None
 
 
 def upload_attachment(session, api_root, page_id, target_id, item, data):

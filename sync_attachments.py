@@ -1,9 +1,14 @@
 """Plan and checkpoint attachment transfers for corresponding pages."""
 
 from collections import defaultdict
+import sys
 
 from sync_apply import ApplyError, WriteRejected, save_state
 from sync_plan import Change
+
+
+class AttachmentDownloadError(ApplyError):
+    """A source read failed before any write was attempted for this attachment."""
 
 
 def attachment_entry(item):
@@ -94,6 +99,7 @@ def apply_attachments(path, state, pair, actions, list_files, download, upload):
         for source, entry in mapping.items()
         for target, other in mapping.items() if source != target
     }
+    failed_downloads = 0
     for change in actions:
         if change[0] not in {"CREATE", "UPDATE"}:
             continue
@@ -104,7 +110,12 @@ def apply_attachments(path, state, pair, actions, list_files, download, upload):
         target_id = counterpart["id"] if counterpart else None
         expected = counterpart["version"] + 1 if counterpart else 1
 
-        data = download(source, item)
+        try:
+            data = download(source, item)
+        except AttachmentDownloadError as error:
+            failed_downloads += 1
+            print(f"  FAILED {change.description}: {error}", file=sys.stderr)
+            continue
         fresh_source = {file["id"]: attachment_entry(file) for file in list_files(source, entry["pageId"])}
         if fresh_source.get(entry["id"]) != entry:
             raise ApplyError("The source attachment changed after planning. Run plan again.")
@@ -138,3 +149,5 @@ def apply_attachments(path, state, pair, actions, list_files, download, upload):
         del pair["pending"]
         save_state(path, state)
         print(f"  DONE {change.description} [{result['id']}]")
+    if failed_downloads:
+        raise ApplyError(f"Sync incomplete: {failed_downloads} attachment download(s) failed.")
