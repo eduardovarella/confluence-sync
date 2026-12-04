@@ -46,3 +46,5 @@ For scoped API tokens, folder and page operations need `read:page:confluence`, `
 Keep the local state file between runs. Confirmed writes are saved as they complete, so a rerun skips them. If a response is lost, the pending operation blocks further apply runs. Check the target folder or page against the pending entry in `state.json` before retrying. Back up the state file before making a manual correction. Clear a pending entry only after verifying that the write did not happen or recording the confirmed mapping and versions.
 
 If a source attachment download fails, apply reports the filename and continues with independent attachment transfers. It leaves the failed attachment's destination copy and saved versions intact, exits with an incomplete status, and keeps the previous successful-sync timestamp.
+
+The preview also flags a zero-byte version that would replace a non-empty copy of a mapped attachment. Apply defers that update, preserves the non-empty copy, and continues independent transfers. The run reports an incomplete status until the flagged attachment is resolved.

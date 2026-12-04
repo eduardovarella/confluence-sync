@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 import sys
+from typing import NamedTuple
 
 from sync_apply import ApplyError, WriteRejected, save_state
 from sync_plan import Change
@@ -9,6 +10,13 @@ from sync_plan import Change
 
 class AttachmentDownloadError(ApplyError):
     """A source read failed before any write was attempted for this attachment."""
+
+
+class DeferredAttachmentReview(NamedTuple):
+    """A review item that does not prevent independent writes."""
+
+    action: str
+    description: str
 
 
 def attachment_entry(item):
@@ -86,6 +94,13 @@ def compare_files(first, second, left, right, mappings, left_page, right_page):
 
 
 def file_change(action, source, target, item, target_page, counterpart=None):
+    if (action == "UPDATE" and item.get("size") == 0
+            and (counterpart.get("size") or 0) > 0):
+        return DeferredAttachmentReview(
+            "REVIEW",
+            f"{source} attachment {item['title']!r} [{item['id']}] is zero bytes; "
+            f"preserving the non-empty copy on {target} [{counterpart['id']}]",
+        )
     location = f"page [{target_page}]" if target_page else f"planned copy of page [{item['parentId']}]"
     description = f"{source} attachment {item['title']!r} [{item['id']}] -> {target} {location}"
     return Change(action, description, source, target, item, counterpart)
@@ -149,5 +164,11 @@ def apply_attachments(path, state, pair, actions, list_files, download, upload):
         del pair["pending"]
         save_state(path, state)
         print(f"  DONE {change.description} [{result['id']}]")
+    deferred_reviews = sum(isinstance(action, DeferredAttachmentReview) for action in actions)
+    problems = []
     if failed_downloads:
-        raise ApplyError(f"Sync incomplete: {failed_downloads} attachment download(s) failed.")
+        problems.append(f"{failed_downloads} attachment download(s) failed")
+    if deferred_reviews:
+        problems.append(f"{deferred_reviews} attachment(s) need review")
+    if problems:
+        raise ApplyError(f"Sync incomplete: {', '.join(problems)}.")

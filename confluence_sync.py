@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 from dotenv import load_dotenv
 import requests
 from sync_apply import ApplyError, WriteRejected, apply_changes, check_pending, lock_state, read_state
-from sync_attachments import AttachmentDownloadError, apply_attachments, plan_attachments
+from sync_attachments import AttachmentDownloadError, DeferredAttachmentReview, apply_attachments, plan_attachments
 from sync_links import plan_links
 from sync_plan import build_plan, load_mappings, print_plan
 
@@ -314,7 +314,8 @@ def process_plan(args, endpoints, folders, inventories, actions, path, state, pa
                 print(f"  LINK {note}")
             if not applying:
                 return 0
-            if any(action[0] == "REVIEW" for action in actions + attachment_actions):
+            if any(action[0] == "REVIEW" and not isinstance(action, DeferredAttachmentReview)
+                   for action in actions + attachment_actions):
                 raise ApplyError("Resolve the flagged items before applying changes.")
 
             def after_pages():
