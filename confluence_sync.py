@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 import requests
 from sync_apply import ApplyError, WriteRejected, apply_changes, check_pending, lock_state, read_state
 from sync_attachments import apply_attachments, plan_attachments
+from sync_links import plan_links
 from sync_plan import build_plan, load_mappings, print_plan
 
 ROOT = Path(__file__).resolve().parent
@@ -55,7 +56,7 @@ def load_pair(config_path, pair_name):
             if not re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", cloud_id):
                 raise DiscoveryError(f"Tenant {name!r} needs a valid cloudId for its scoped token.")
             api_root = f"https://api.atlassian.com/ex/confluence/{cloud_id}"
-        endpoints.append((name, folder_id, api_root, email, token))
+        endpoints.append((name, folder_id, api_root, email, token, site.rstrip("/")))
 
     if endpoints[0][2].lower() == endpoints[1][2].lower():
         raise DiscoveryError(f"Pair {pair_name!r} must use two different tenants.")
@@ -181,7 +182,7 @@ def upload_attachment(session, api_root, page_id, target_id, item, data):
 
 
 def inventory(endpoint, versioned_ids=()):
-    name, folder_id, api_root, email, token = endpoint
+    name, folder_id, api_root, email, token, _ = endpoint
     folder_url = f"{api_root}/wiki/api/v2/folders/{folder_id}"
     with open_session(email, token) as session:
         folder = get_json(session, folder_url)
@@ -280,9 +281,11 @@ def process_plan(args, endpoints, folders, inventories, actions, path, state, pa
     with ExitStack() as stack:
         sessions = {}
         api_urls = {}
-        for name, _, api_root, email, token in endpoints:
+        sites = {}
+        for name, _, api_root, email, token, site in endpoints:
             sessions[name] = stack.enter_context(open_session(email, token))
             api_urls[name] = api_root
+            sites[name] = site
 
         def read(tenant, route, *, body=False):
             params = {"body-format": "storage"} if body else None
@@ -304,8 +307,11 @@ def process_plan(args, endpoints, folders, inventories, actions, path, state, pa
             attachment_actions = plan_attachments(
                 tuple(folders), inventories, pair["mappings"], actions, pair.get("attachments", []), list_files,
             )
+            page_bodies, link_notes = plan_links(sites, folders, inventories, pair["mappings"], actions, read)
             applying = args.command == "apply"
             print_plan(args.pair, actions + attachment_actions, applying=applying)
+            for note in link_notes:
+                print(f"  LINK {note}")
             if not applying:
                 return 0
             if any(action[0] == "REVIEW" for action in actions + attachment_actions):
@@ -315,7 +321,7 @@ def process_plan(args, endpoints, folders, inventories, actions, path, state, pa
                 apply_attachments(path, state, pair, attachment_actions, list_files, download, upload)
 
             return apply_changes(path, state, pair, folders, inventories, actions, read, write,
-                                 after_pages=after_pages)
+                                 after_pages=after_pages, page_bodies=page_bodies)
         except DiscoveryError as error:
             raise ApplyError(str(error)) from None
         except (KeyError, TypeError, AttributeError, ValueError):

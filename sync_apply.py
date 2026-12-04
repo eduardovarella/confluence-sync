@@ -60,7 +60,7 @@ def check_pending(pair):
         )
 
 
-def prepare_write(change, parents, roots, read):
+def prepare_write(change, parents, roots, read, page_bodies):
     source, target, item = change.source, change.target, change.item
     kind = item["type"]
     route = f"{kind}s"
@@ -74,9 +74,13 @@ def prepare_write(change, parents, roots, read):
     payload = {"title": current["title"]}
     if kind == "page":
         source_entry["version"] = current["version"]["number"]
+        body = current["body"]["storage"]["value"]
+        original, rewritten = page_bodies.get((source, item["id"]), (body, body))
+        if body != original:
+            raise ApplyError("The source page body changed after planning. Run plan again.")
         payload.update(status="current", body={
             "representation": "storage",
-            "value": current["body"]["storage"]["value"],
+            "value": rewritten,
         })
 
     if change.action == "UPDATE":
@@ -98,7 +102,8 @@ def prepare_write(change, parents, roots, read):
     return route, payload, source_entry, parent_id
 
 
-def apply_changes(path, state, pair, roots, inventories, actions, read, write, *, after_pages=None):
+def apply_changes(path, state, pair, roots, inventories, actions, read, write, *,
+                  after_pages=None, page_bodies=None):
     first, second = roots
     directions = ((first, second), (second, first))
     parents = {
@@ -117,7 +122,7 @@ def apply_changes(path, state, pair, roots, inventories, actions, read, write, *
             continue
         source, target, item = change.source, change.target, change.item
         kind = item["type"]
-        route, payload, source_entry, parent_id = prepare_write(change, parents, roots, read)
+        route, payload, source_entry, parent_id = prepare_write(change, parents, roots, read, page_bodies or {})
         source_entry["kind"] = kind
         pair["pending"] = {
             "action": change.action, "kind": kind, "source": source, "target": target,

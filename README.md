@@ -37,7 +37,9 @@ Review the preview, then run:
 .\ConfluenceSync.ps1 apply example
 ```
 
-Apply builds a fresh plan, stops if any item needs review, and creates folders and pages before their descendants. It copies current page bodies in Confluence storage format and rechecks page versions before updating. It then copies attachments for new and already-mapped pages, preserving filenames so embedded images that refer to local attachments can resolve. Link rewriting is a separate task.
+Apply builds a fresh plan, stops if any item needs review, and creates folders and pages before their descendants. It copies current page bodies in Confluence storage format and rechecks page versions before updating. It then copies attachments for new and already-mapped pages, preserving filenames so embedded images that refer to local attachments can resolve.
+
+When a page is copied or updated, supported internal links to mapped or planned pages are rewritten for the receiving tenant. This covers native Confluence page references and common page URLs. External URLs are preserved. Unmatched Confluence references are reported in `LINK` notes and retained as written. Previously synced pages get link rewrites when a page change is next transferred. For scoped tokens, reading space keys for link rewriting needs `read:space:confluence`.
 
 For scoped API tokens, folder and page operations need `read:page:confluence`, `write:page:confluence`, and `write:folder:confluence` as applicable. Attachment operations use `read:attachment:confluence`, `write:attachment:confluence`, and `read:content-details:confluence` as applicable. The preview flags same-name unmapped files, missing mapped attachments, renamed files, and edits made on both tenants for review.
 
