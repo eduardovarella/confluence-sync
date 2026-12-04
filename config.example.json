@@ -1,0 +1,20 @@
+{
+  "tenants": {
+    "first": {
+      "siteUrl": "https://first.atlassian.net",
+      "email": "you@example.com",
+      "tokenEnv": "CONFLUENCE_FIRST_TOKEN"
+    },
+    "second": {
+      "siteUrl": "https://second.atlassian.net",
+      "email": "you@example.com",
+      "tokenEnv": "CONFLUENCE_SECOND_TOKEN"
+    }
+  },
+  "pairs": {
+    "example": {
+      "first": "123456",
+      "second": "789012"
+    }
+  }
+}
