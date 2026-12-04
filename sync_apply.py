@@ -98,7 +98,7 @@ def prepare_write(change, parents, roots, read):
     return route, payload, source_entry, parent_id
 
 
-def apply_changes(path, state, pair, roots, inventories, actions, read, write):
+def apply_changes(path, state, pair, roots, inventories, actions, read, write, *, after_pages=None):
     first, second = roots
     directions = ((first, second), (second, first))
     parents = {
@@ -152,6 +152,8 @@ def apply_changes(path, state, pair, roots, inventories, actions, read, write):
         save_state(path, state)
         print(f"  DONE {change.description} [{target_id}]")
 
+    if after_pages is not None:
+        after_pages()
     pair["lastSuccessfulSync"] = datetime.now(timezone.utc).isoformat()
     save_state(path, state)
     return 0

@@ -8,11 +8,12 @@ import os
 from pathlib import Path
 import re
 import sys
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 from dotenv import load_dotenv
 import requests
 from sync_apply import ApplyError, WriteRejected, apply_changes, check_pending, lock_state, read_state
+from sync_attachments import apply_attachments, plan_attachments
 from sync_plan import build_plan, load_mappings, print_plan
 
 ROOT = Path(__file__).resolve().parent
@@ -88,9 +89,9 @@ def open_session(email, token):
     return session
 
 
-def write_json(session, method, url, payload):
+def write_json(session, method, url, **kwargs):
     try:
-        response = session.request(method, url, json=payload, timeout=30, allow_redirects=False)
+        response = session.request(method, url, timeout=90, allow_redirects=False, **kwargs)
     except requests.RequestException:
         raise ApplyError("Confluence write outcome is unknown. A pending write was saved.") from None
     status = response.status_code
@@ -104,11 +105,11 @@ def write_json(session, method, url, payload):
         raise ApplyError("Confluence returned invalid JSON. A pending write was saved.") from None
 
 
-def descendants(session, folder_url):
-    params = {"limit": 100}
+def paginate(session, url, **filters):
+    params = {"limit": 100, **filters}
     seen_cursors = set()
     while True:
-        batch = get_json(session, f"{folder_url}/descendants", params)
+        batch = get_json(session, url, params.copy())
         yield from batch["results"]
         next_link = batch.get("_links", {}).get("next")
         if not next_link:
@@ -123,12 +124,68 @@ def descendants(session, folder_url):
         params["cursor"] = cursor
 
 
+def list_attachments(session, api_root, page_id):
+    url = f"{api_root}/wiki/api/v2/pages/{page_id}/attachments"
+    return [attachment_metadata(item, page_id) for item in paginate(session, url, status="current")
+            if item.get("status", "current") == "current"]
+
+
+def attachment_metadata(item, page_id):
+    item_id = str(item["id"]).removeprefix("att")
+    if not re.fullmatch(r"[0-9]+", item_id):
+        raise ValueError("Invalid attachment ID")
+    version = item["version"]["number"]
+    if type(version) is not int or version < 1:
+        raise ValueError("Invalid attachment version")
+    return {"id": item_id, "parentId": page_id, "title": item["title"], "version": version,
+            "size": item.get("fileSize"), "type": "attachment"}
+
+
+def download_attachment(session, api_root, item):
+    url = f"{api_root}/wiki/rest/api/content/{item['parentId']}/child/attachment/{item['id']}/download"
+    try:
+        response = session.get(url, params={"version": item["version"]}, timeout=90,
+                               allow_redirects=False)
+        # Signed media URLs carry their own authorization. Never forward the tenant token.
+        with requests.Session() as media:
+            media.trust_env = False
+            for _ in range(5):
+                if not response.is_redirect:
+                    break
+                url = urljoin(response.url, response.headers["Location"])
+                parsed = urlsplit(url)
+                if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
+                    raise ApplyError("Confluence returned an invalid attachment download URL.")
+                response = media.get(url, timeout=90, allow_redirects=False)
+        if response.status_code != 200:
+            raise ApplyError(f"Attachment download failed (HTTP {response.status_code}).")
+        if item["size"] is not None and len(response.content) != item["size"]:
+            raise ApplyError("Downloaded attachment size differs from the planned file.")
+        return response.content
+    except requests.RequestException:
+        raise ApplyError("Could not download the source attachment.") from None
+
+
+def upload_attachment(session, api_root, page_id, target_id, item, data):
+    url = f"{api_root}/wiki/rest/api/content/{page_id}/child/attachment"
+    if target_id is not None:
+        url += f"/{target_id}/data"
+    payload = write_json(session, "POST", url, headers={"X-Atlassian-Token": "nocheck"},
+                         files={"file": (item["title"], data)}, data={"minorEdit": "true"})
+    if "results" in payload:
+        (payload,) = payload["results"]
+    result = attachment_metadata(payload, page_id)
+    if result["title"] != item["title"]:
+        raise ApplyError("Confluence returned an unexpected attachment filename. Review the pending write.")
+    return result
+
+
 def inventory(endpoint, versioned_ids=()):
     name, folder_id, api_root, email, token = endpoint
     folder_url = f"{api_root}/wiki/api/v2/folders/{folder_id}"
     with open_session(email, token) as session:
         folder = get_json(session, folder_url)
-        items = list(descendants(session, folder_url))
+        items = list(paginate(session, f"{folder_url}/descendants"))
         for item in items:
             if (item["type"] == "page" and item["id"] in versioned_ids
                     and item.get("status", "current") == "current"):
@@ -215,31 +272,50 @@ def run(args, endpoints, roots, state_path):
         except (KeyError, TypeError, AttributeError):
             print("Unexpected content metadata from Confluence.", file=sys.stderr)
             return 1
-        print_plan(args.pair, actions, applying=(args.command == "apply"))
-        if args.command == "apply":
-            if any(action[0] == "REVIEW" for action in actions):
-                raise ApplyError("Resolve the flagged items before applying changes.")
-            return execute_apply(endpoints, folders, inventories, actions, state_path, state, pair)
+        return process_plan(args, endpoints, folders, inventories, actions, state_path, state, pair)
     return 0
 
 
-def execute_apply(endpoints, folders, inventories, actions, path, state, pair):
+def process_plan(args, endpoints, folders, inventories, actions, path, state, pair):
     with ExitStack() as stack:
         sessions = {}
         api_urls = {}
         for name, _, api_root, email, token in endpoints:
             sessions[name] = stack.enter_context(open_session(email, token))
-            api_urls[name] = f"{api_root}/wiki/api/v2"
+            api_urls[name] = api_root
 
         def read(tenant, route, *, body=False):
             params = {"body-format": "storage"} if body else None
-            return get_json(sessions[tenant], f"{api_urls[tenant]}/{route}", params)
+            return get_json(sessions[tenant], f"{api_urls[tenant]}/wiki/api/v2/{route}", params)
 
         def write(tenant, method, route, payload):
-            return write_json(sessions[tenant], method, f"{api_urls[tenant]}/{route}", payload)
+            return write_json(sessions[tenant], method, f"{api_urls[tenant]}/wiki/api/v2/{route}", json=payload)
+
+        def list_files(tenant, page_id):
+            return list_attachments(sessions[tenant], api_urls[tenant], page_id)
+
+        def download(tenant, item):
+            return download_attachment(sessions[tenant], api_urls[tenant], item)
+
+        def upload(tenant, page_id, target_id, item, data):
+            return upload_attachment(sessions[tenant], api_urls[tenant], page_id, target_id, item, data)
 
         try:
-            return apply_changes(path, state, pair, folders, inventories, actions, read, write)
+            attachment_actions = plan_attachments(
+                tuple(folders), inventories, pair["mappings"], actions, pair.get("attachments", []), list_files,
+            )
+            applying = args.command == "apply"
+            print_plan(args.pair, actions + attachment_actions, applying=applying)
+            if not applying:
+                return 0
+            if any(action[0] == "REVIEW" for action in actions + attachment_actions):
+                raise ApplyError("Resolve the flagged items before applying changes.")
+
+            def after_pages():
+                apply_attachments(path, state, pair, attachment_actions, list_files, download, upload)
+
+            return apply_changes(path, state, pair, folders, inventories, actions, read, write,
+                                 after_pages=after_pages)
         except DiscoveryError as error:
             raise ApplyError(str(error)) from None
         except (KeyError, TypeError, AttributeError, ValueError):

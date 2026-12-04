@@ -19,5 +19,5 @@ Draft. Approve the solution and plan before starting implementation. After each 
 
 ## 4. Attachments and links
 
-- [ ] 4.1 Copy attachments and verify reruns skip unchanged files and flag unexpected edits on both sides.
+- [x] 4.1 Copy attachments and verify reruns skip unchanged files and flag unexpected edits on both sides.
 - [ ] 4.2 Verify embedded images and implement the agreed link handling with representative content from both test tenants.
