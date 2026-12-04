@@ -28,3 +28,15 @@ Discovery uses only GET requests and makes no sync-state changes. A tenant acces
 ```
 
 The plan lists creates and page updates with their direction, skips, and items that need review. It reads `state.json` beside the configuration file when present. Without saved mappings, it treats the pair as a first sync and flags possible matches for review. The planner checks for title collisions within the visible folder trees. The preview makes no remote or local state changes.
+
+## Apply folder and page changes
+
+Review the preview, then run:
+
+```powershell
+.\ConfluenceSync.ps1 apply example
+```
+
+Apply builds a fresh plan, stops if any item needs review, and creates folders and pages before their descendants. It copies current page bodies in Confluence storage format and rechecks page versions before updating. Attachment transfer and link rewriting are planned separately. For scoped API tokens, apply also needs `read:page:confluence`, `write:page:confluence`, and `write:folder:confluence` as applicable.
+
+Keep the local state file between runs. Confirmed writes are saved as they complete, so a rerun skips them. If a response is lost, the pending operation blocks further apply runs. Check the target folder or page against the pending entry in `state.json` before retrying. Back up the state file before making a manual correction. Clear a pending entry only after verifying that the write did not happen or recording the confirmed mapping and versions.

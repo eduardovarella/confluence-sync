@@ -1,13 +1,18 @@
 """Read and compare folder-pair inventories without writing sync state."""
 
-import json
+from typing import NamedTuple
 
 
-def load_mappings(path, pair_name, roots):
-    try:
-        state = json.loads(path.read_text(encoding="utf-8-sig"))
-    except FileNotFoundError:
-        return []
+class Change(NamedTuple):
+    action: str
+    description: str
+    source: str
+    target: str
+    item: dict
+    counterpart: dict | None = None
+
+
+def load_mappings(pair_name, roots, state):
     try:
         pair = state["pairs"].get(pair_name)
         if pair is None:
@@ -56,6 +61,8 @@ def build_plan(roots, inventories, mappings):
             actions.append(("REVIEW", f"{label} is missing from one or both visible trees"))
         elif a["type"] != b["type"] or a["type"] not in {"page", "folder"}:
             actions.append(("REVIEW", f"{label} has unsupported or mismatched content types"))
+        elif any(item.get("status", "current") != "current" for item in (a, b)):
+            actions.append(("REVIEW", f"{label} includes content that is no longer current"))
         elif matched[first].get(a["parentId"]) != b["parentId"]:
             actions.append(("REVIEW", f"{label} has different parents"))
         elif a["type"] == "folder":
@@ -68,9 +75,9 @@ def build_plan(roots, inventories, mappings):
             if changed == (True, True):
                 actions.append(("REVIEW", f"{label} changed on both tenants"))
             elif changed == (True, False):
-                actions.append(("UPDATE", f"{describe(first, a)} -> {second} [{b['id']}]"))
+                actions.append(Change("UPDATE", f"{describe(first, a)} -> {second} [{b['id']}]", first, second, a, b))
             elif changed == (False, True):
-                actions.append(("UPDATE", f"{describe(second, b)} -> {first} [{a['id']}]"))
+                actions.append(Change("UPDATE", f"{describe(second, b)} -> {first} [{a['id']}]", second, first, b, a))
             else:
                 actions.append(("SKIP", f"{label} unchanged"))
 
@@ -83,6 +90,10 @@ def build_plan(roots, inventories, mappings):
             label = describe(source, item)
             if kind not in {"page", "folder"}:
                 actions.append(("SKIP", f"{label} is an unsupported content type"))
+                continue
+            status = item.get("status", "current")
+            if status != "current":
+                actions.append(("SKIP", f"{label} has status {status!r}; only current content is copied"))
                 continue
 
             target_parent = matched[source].get(parent)
@@ -105,16 +116,17 @@ def build_plan(roots, inventories, mappings):
                 continue
 
             location = f"under [{target_parent}]" if target_parent is not None else f"under planned copy of [{parent}]"
-            actions.append(("CREATE", f"{label} -> {target} {location}"))
+            actions.append(Change("CREATE", f"{label} -> {target} {location}", source, target, item))
             would_create.add(item_id)
     return actions
 
 
-def print_plan(pair_name, actions):
-    print(f"Plan for {pair_name} (read-only)")
-    for action, description in actions:
+def print_plan(pair_name, actions, *, applying=False):
+    mode = "apply" if applying else "read-only"
+    print(f"Plan for {pair_name} ({mode})")
+    for action, description, *_ in actions:
         print(f"  {action} {description}")
     counts = {action: 0 for action in ("CREATE", "UPDATE", "SKIP", "REVIEW")}
-    for action, _ in actions:
+    for action, *_ in actions:
         counts[action] += 1
     print("Summary: " + ", ".join(f"{count} {action.lower()}" for action, count in counts.items()))

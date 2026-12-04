@@ -14,8 +14,8 @@ Draft. Approve the solution and plan before starting implementation. After each 
 
 ## 3. Apply folder and page changes
 
-- [ ] 3.1 Apply folder and page operations in hierarchy order and verify updates in both directions and skip pages with unexpected edits on both sides.
-- [ ] 3.2 Persist mappings and progress, verify recovery after interrupted writes, and record successful sync times.
+- [x] 3.1 Apply folder and page operations in hierarchy order and verify updates in both directions and skip pages with unexpected edits on both sides.
+- [x] 3.2 Persist mappings and progress, verify recovery after interrupted writes, and record successful sync times.
 
 ## 4. Attachments and links
 

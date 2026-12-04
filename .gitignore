@@ -1,5 +1,7 @@
 /.env
 /config.json
 /state.json
+*.json.lock
+.confluence-sync-*.tmp
 /.venv/
 __pycache__

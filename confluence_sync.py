@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from dotenv import load_dotenv
 import requests
+from sync_apply import ApplyError, WriteRejected, apply_changes, check_pending, lock_state, read_state
 from sync_plan import build_plan, load_mappings, print_plan
 
 ROOT = Path(__file__).resolve().parent
@@ -79,6 +81,29 @@ def get_json(session, url, params=None):
         raise DiscoveryError("Confluence returned invalid JSON.") from None
 
 
+def open_session(email, token):
+    session = requests.Session()
+    session.auth = (email, token)
+    session.headers["Accept"] = "application/json"
+    return session
+
+
+def write_json(session, method, url, payload):
+    try:
+        response = session.request(method, url, json=payload, timeout=30, allow_redirects=False)
+    except requests.RequestException:
+        raise ApplyError("Confluence write outcome is unknown. A pending write was saved.") from None
+    status = response.status_code
+    if status in {400, 401, 403, 404, 405, 409, 412, 413, 415, 422, 429}:
+        raise WriteRejected(f"Confluence rejected the write (HTTP {status}).")
+    if status not in {200, 201}:
+        raise ApplyError(f"Confluence returned HTTP {status}. A pending write was saved.")
+    try:
+        return response.json()
+    except ValueError:
+        raise ApplyError("Confluence returned invalid JSON. A pending write was saved.") from None
+
+
 def descendants(session, folder_url):
     params = {"limit": 100}
     seen_cursors = set()
@@ -101,13 +126,12 @@ def descendants(session, folder_url):
 def inventory(endpoint, versioned_ids=()):
     name, folder_id, api_root, email, token = endpoint
     folder_url = f"{api_root}/wiki/api/v2/folders/{folder_id}"
-    with requests.Session() as session:
-        session.auth = (email, token)
-        session.headers["Accept"] = "application/json"
+    with open_session(email, token) as session:
         folder = get_json(session, folder_url)
         items = list(descendants(session, folder_url))
         for item in items:
-            if item["type"] == "page" and item["id"] in versioned_ids:
+            if (item["type"] == "page" and item["id"] in versioned_ids
+                    and item.get("status", "current") == "current"):
                 page = get_json(session, f"{api_root}/wiki/api/v2/pages/{item['id']}")
                 item["version"] = page["version"]["number"]
     return folder, items
@@ -126,31 +150,49 @@ def print_inventory(endpoint, folder, items):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["discover", "plan"])
+    parser.add_argument("command", choices=["discover", "plan", "apply"])
     parser.add_argument("pair", help="Name of the folder pair in config.json")
     parser.add_argument("--config", type=Path, default=ROOT / "config.json")
-    parser.add_argument("--state", type=Path, help="State file for plan (defaults to state.json beside config)")
+    parser.add_argument("--state", type=Path, help="State file for plan and apply (defaults to state.json beside config)")
     args = parser.parse_args()
 
     load_dotenv(ROOT / ".env", override=False, interpolate=False)
     try:
         endpoints = load_pair(args.config, args.pair)
         roots = {name: folder_id for name, folder_id, *_ in endpoints}
-        mappings = []
     except DiscoveryError as error:
         print(f"Configuration: {error}", file=sys.stderr)
         return 2
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         print(f"Could not read the expected configuration from {args.config}.", file=sys.stderr)
         return 2
-    if args.command == "plan":
-        state_path = args.state or args.config.with_name("state.json")
+    state_path = (args.state or args.config.with_name("state.json")).resolve()
+    try:
+        with ExitStack() as stack:
+            if args.command == "apply":
+                stack.enter_context(lock_state(state_path))
+            return run(args, endpoints, roots, state_path)
+    except ApplyError as error:
+        print(f"{args.command}: {error}", file=sys.stderr)
+        return 1
+    except OSError:
+        print(f"Could not access sync state at {state_path}.", file=sys.stderr)
+        return 2
+
+
+def run(args, endpoints, roots, state_path):
+    mappings = []
+    if args.command != "discover":
         try:
-            mappings = load_mappings(state_path, args.pair, roots)
-        except (OSError, ValueError):
+            state = read_state(state_path)
+            mappings = load_mappings(args.pair, roots, state)
+            pair = state["pairs"].setdefault(args.pair, {"folders": roots, "mappings": mappings})
+            check_pending(pair)
+        except (ValueError, KeyError, TypeError, AttributeError):
             print(f"Could not read valid mappings for {args.pair!r} from {state_path}.", file=sys.stderr)
             return 2
 
+    folders = {}
     inventories = {}
     for endpoint in endpoints:
         name = endpoint[0]
@@ -159,6 +201,7 @@ def main():
             folder, items = inventory(endpoint, versioned_ids)
             if args.command == "discover":
                 print_inventory(endpoint, folder, items)
+            folders[name] = folder
             inventories[name] = items
         except DiscoveryError as error:
             print(f"{name}: {error}", file=sys.stderr)
@@ -166,14 +209,41 @@ def main():
             print(f"{name}: Unexpected response from Confluence.", file=sys.stderr)
     if len(inventories) != len(endpoints):
         return 1
-    if args.command == "plan":
+    if args.command != "discover":
         try:
             actions = build_plan(roots, inventories, mappings)
         except (KeyError, TypeError, AttributeError):
             print("Unexpected content metadata from Confluence.", file=sys.stderr)
             return 1
-        print_plan(args.pair, actions)
+        print_plan(args.pair, actions, applying=(args.command == "apply"))
+        if args.command == "apply":
+            if any(action[0] == "REVIEW" for action in actions):
+                raise ApplyError("Resolve the flagged items before applying changes.")
+            return execute_apply(endpoints, folders, inventories, actions, state_path, state, pair)
     return 0
+
+
+def execute_apply(endpoints, folders, inventories, actions, path, state, pair):
+    with ExitStack() as stack:
+        sessions = {}
+        api_urls = {}
+        for name, _, api_root, email, token in endpoints:
+            sessions[name] = stack.enter_context(open_session(email, token))
+            api_urls[name] = f"{api_root}/wiki/api/v2"
+
+        def read(tenant, route, *, body=False):
+            params = {"body-format": "storage"} if body else None
+            return get_json(sessions[tenant], f"{api_urls[tenant]}/{route}", params)
+
+        def write(tenant, method, route, payload):
+            return write_json(sessions[tenant], method, f"{api_urls[tenant]}/{route}", payload)
+
+        try:
+            return apply_changes(path, state, pair, folders, inventories, actions, read, write)
+        except DiscoveryError as error:
+            raise ApplyError(str(error)) from None
+        except (KeyError, TypeError, AttributeError, ValueError):
+            raise ApplyError("Confluence returned unexpected metadata. Check the plan and any pending write.") from None
 
 
 if __name__ == "__main__":
