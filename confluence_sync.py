@@ -181,12 +181,42 @@ def upload_attachment(session, api_root, page_id, target_id, item, data):
     return result
 
 
+def walk_children(session, api_url, root_id):
+    child_routes = {
+        "database": "databases",
+        "embed": "embeds",
+        "folder": "folders",
+        "page": "pages",
+        "whiteboard": "whiteboards",
+    }
+
+    def children(kind, parent_id, depth):
+        route = child_routes[kind]
+        url = f"{api_url}/{route}/{parent_id}/direct-children"
+        return (dict(item, parentId=parent_id, depth=depth) for item in paginate(session, url))
+
+    stack = [children("folder", root_id, 1)]
+    seen = {root_id}
+    while stack:
+        item = next(stack[-1], None)
+        if item is None:
+            stack.pop()
+            continue
+        item_id = item["id"]
+        if not re.fullmatch(r"[0-9]+", item_id) or item_id in seen:
+            raise DiscoveryError("Confluence returned an invalid or repeated child ID.")
+        seen.add(item_id)
+        yield item
+        if item["type"] in child_routes and item.get("status", "current") == "current":
+            stack.append(children(item["type"], item_id, item["depth"] + 1))
+
+
 def inventory(endpoint, versioned_ids=()):
     name, folder_id, api_root, email, token, _ = endpoint
-    folder_url = f"{api_root}/wiki/api/v2/folders/{folder_id}"
+    api_url = f"{api_root}/wiki/api/v2"
     with open_session(email, token) as session:
-        folder = get_json(session, folder_url)
-        items = list(paginate(session, f"{folder_url}/descendants"))
+        folder = get_json(session, f"{api_url}/folders/{folder_id}")
+        items = list(walk_children(session, api_url, folder_id))
         for item in items:
             if (item["type"] == "page" and item["id"] in versioned_ids
                     and item.get("status", "current") == "current"):
